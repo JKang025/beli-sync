@@ -104,17 +104,39 @@ class ThrottledTransport:
         return _decode_or_raise(response)
 
 
-def _decode_or_raise(response: httpx.Response) -> dict[str, Any]:
-    """Map a response to JSON, or to the error type its status implies.
+def _server_detail(response: httpx.Response) -> str:
+    """Extract only the generic `detail`/`code` error strings from a body.
 
-    Response bodies are never included in error messages: on an auth endpoint
-    they can echo account details, and on a read endpoint they can contain the
-    user's own restaurant data, neither of which belongs in a traceback.
+    Response bodies are otherwise never surfaced: a read endpoint's body holds
+    the user's own restaurant data and an auth endpoint's could echo account
+    details, neither of which belongs in a traceback. These two keys are the
+    exception because Django SimpleJWT populates them with fixed, non-identifying
+    strings ("No active account found with the given credentials"), and knowing
+    which one came back is the difference between a wrong password and an
+    identifier the backend does not recognise. Length is capped so an
+    unexpected body cannot dump itself into the message.
     """
+    try:
+        body: Any = response.json()
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    fields: list[str] = [
+        f"{key}={body[key]!r}"
+        for key in ("detail", "code")
+        if isinstance(body.get(key), str)
+    ]
+    return (" Beli said: " + ", ".join(fields)[:200]) if fields else ""
+
+
+def _decode_or_raise(response: httpx.Response) -> dict[str, Any]:
+    """Map a response to JSON, or to the error type its status implies."""
     status: int = response.status_code
     if status in (400, 401):
         raise BeliAuthError(
-            f"HTTP {status}: credentials or refresh token rejected. Log in again."
+            f"HTTP {status}: credentials or refresh token rejected."
+            f"{_server_detail(response)}"
         )
     if status == 403:
         raise BeliForbiddenError(

@@ -92,10 +92,23 @@ def login(tokens: TokenPathOption = DEFAULT_TOKEN_PATH) -> None:
 
     with ThrottledTransport() as transport:
         client = BeliClient(transport)
+        identifier_kind: str = "email" if credentials.email else "phone"
         try:
             minted: TokenPair = client.login(credentials)
         except BeliError as error:
-            typer.secho(f"Login failed: {error}", fg=typer.colors.RED, err=True)
+            typer.secho(f"Login failed ({identifier_kind}): {error}", fg=typer.colors.RED, err=True)
+            if credentials.email:
+                # Beli onboarding is phone-first, and the one working reference
+                # implementation sends phone_no exclusively, so email may simply
+                # not be a usable login identifier for this account.
+                typer.secho(
+                    "\nBeli signs up by phone number. If this account was created "
+                    "with a phone, swap BELI_EMAIL for BELI_PHONE in .env:\n"
+                    "  BELI_PHONE=+14155551234\n"
+                    "Beli throttles repeated logins, so wait a moment before retrying.",
+                    fg=typer.colors.YELLOW,
+                    err=True,
+                )
             raise typer.Exit(1) from None
         write_tokens(tokens, minted)
 

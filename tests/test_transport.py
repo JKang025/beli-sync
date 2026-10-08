@@ -66,3 +66,35 @@ def test_non_object_json_is_a_contract_error() -> None:
     )
     with ThrottledTransport() as transport, pytest.raises(BeliContractError):
         transport.request_json("GET", f"{API_HOST}/api/get-bookmark/", bearer_token="t")
+
+
+@respx.mock
+def test_auth_error_surfaces_belis_own_detail_string() -> None:
+    """SimpleJWT's `detail` distinguishes a bad password from an unknown identifier."""
+    respx.post(f"{API_HOST}/api/token/").mock(
+        return_value=httpx.Response(
+            401,
+            json={"detail": "No active account found with the given credentials", "code": "x"},
+        )
+    )
+    with ThrottledTransport() as transport:
+        with pytest.raises(BeliAuthError, match="No active account found"):
+            transport.request_json("POST", f"{API_HOST}/api/token/", json_body={})
+
+
+@respx.mock
+def test_auth_error_does_not_leak_other_body_fields() -> None:
+    """Only `detail` and `code` are surfaced; anything else stays out of the message."""
+    respx.post(f"{API_HOST}/api/token/").mock(
+        return_value=httpx.Response(
+            401, json={"detail": "nope", "email": "someone@example.com", "phone": "+1555"}
+        )
+    )
+    with ThrottledTransport() as transport:
+        with pytest.raises(BeliAuthError) as caught:
+            transport.request_json("POST", f"{API_HOST}/api/token/", json_body={})
+
+    message: str = str(caught.value)
+    assert "nope" in message
+    assert "someone@example.com" not in message
+    assert "+1555" not in message
