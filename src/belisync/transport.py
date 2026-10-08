@@ -1,0 +1,143 @@
+"""Throttled HTTP transport for Beli's backend.
+
+This layer owns three concerns that every call needs and no caller should have
+to remember: the browser-shaped headers Beli demands, the minimum spacing
+between requests, and the mapping from HTTP status to our error types.
+
+It deliberately does NOT own authentication — the bearer token is passed in per
+request, so token refresh stays in one place (`BeliClient`) instead of being
+split across layers.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Final
+
+import httpx
+
+from .config import (
+    BROWSER_USER_AGENT,
+    MIN_REQUEST_SPACING_SECONDS,
+    REQUIRED_ORIGIN,
+)
+from .errors import (
+    BeliAuthError,
+    BeliContractError,
+    BeliForbiddenError,
+    BeliThrottledError,
+)
+
+REQUEST_TIMEOUT_SECONDS: Final = 30.0
+
+
+def browser_headers(bearer_token: str | None = None) -> dict[str, str]:
+    """The header set Beli requires on every request.
+
+    Origin and User-Agent are both mandatory: omit either and the backend
+    answers 403 regardless of how valid the bearer token is. Origin's *value*
+    is not validated, only its presence.
+    """
+    headers: dict[str, str] = {
+        "Accept": "application/json",
+        "Origin": REQUIRED_ORIGIN,
+        "Referer": f"{REQUIRED_ORIGIN}/",
+        "User-Agent": BROWSER_USER_AGENT,
+    }
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+    return headers
+
+
+class ThrottledTransport:
+    """An httpx client that paces itself and translates Beli's error codes.
+
+    Mutable state is deliberate and scoped to one field: `_last_request_at`,
+    the monotonic timestamp used to space successive calls. Everything else
+    about a request is derived from its arguments.
+    """
+
+    def __init__(self, client: httpx.Client | None = None) -> None:
+        self._client: httpx.Client = client or httpx.Client(
+            timeout=REQUEST_TIMEOUT_SECONDS,
+            # Beli's hosts should never redirect us; a redirect would mean we
+            # are talking to something other than the API we think we are.
+            follow_redirects=False,
+        )
+        self._last_request_at: float = 0.0
+
+    def __enter__(self) -> ThrottledTransport:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._client.close()
+
+    def _wait_for_slot(self) -> None:
+        """Sleep just long enough to keep requests MIN_REQUEST_SPACING apart."""
+        elapsed: float = time.monotonic() - self._last_request_at
+        remaining: float = MIN_REQUEST_SPACING_SECONDS - elapsed
+        if remaining > 0:
+            time.sleep(remaining)
+        self._last_request_at = time.monotonic()
+
+    def request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        bearer_token: str | None = None,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Issue one throttled request and return its decoded JSON object."""
+        self._wait_for_slot()
+        response: httpx.Response = self._client.request(
+            method,
+            url,
+            headers=browser_headers(bearer_token),
+            params=params,
+            json=json_body,
+        )
+        return _decode_or_raise(response)
+
+
+def _decode_or_raise(response: httpx.Response) -> dict[str, Any]:
+    """Map a response to JSON, or to the error type its status implies.
+
+    Response bodies are never included in error messages: on an auth endpoint
+    they can echo account details, and on a read endpoint they can contain the
+    user's own restaurant data, neither of which belongs in a traceback.
+    """
+    status: int = response.status_code
+    if status in (400, 401):
+        raise BeliAuthError(
+            f"HTTP {status}: credentials or refresh token rejected. Log in again."
+        )
+    if status == 403:
+        raise BeliForbiddenError(
+            "HTTP 403: Beli refused the request. This normally means the Origin "
+            "or User-Agent header was missing or did not look like a browser."
+        )
+    if status == 429:
+        raise BeliThrottledError("HTTP 429: rate-limited. Wait before retrying.")
+    if status == 503:
+        raise BeliThrottledError(
+            "HTTP 503: endpoint temporarily unavailable. /api/followers/ and "
+            "/api/average-score/ are known to do this intermittently."
+        )
+    if status >= 300:
+        raise BeliContractError(
+            f"HTTP {status}: unexpected status; Beli's unofficial API may have changed."
+        )
+    try:
+        decoded: Any = response.json()
+    except ValueError as exc:
+        raise BeliContractError("Response body was not valid JSON") from exc
+    if not isinstance(decoded, dict):
+        raise BeliContractError(
+            f"Expected a JSON object at the top level, got {type(decoded).__name__}"
+        )
+    return decoded

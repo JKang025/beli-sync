@@ -1,0 +1,33 @@
+"""Error types for the Beli client.
+
+The split exists so callers can tell apart the three failure modes that mean
+genuinely different things for an unofficial API: our credentials are wrong
+(BeliAuthError), Beli is pushing back but working (BeliThrottledError), or the
+contract we reverse-engineered no longer holds (BeliContractError).
+"""
+
+from __future__ import annotations
+
+
+class BeliError(Exception):
+    """Base for every failure originating from the Beli backend."""
+
+
+class BeliAuthError(BeliError):
+    """Credentials or refresh token were rejected (HTTP 400/401)."""
+
+
+class BeliForbiddenError(BeliError):
+    """HTTP 403 — almost always a missing or unconvincing Origin/User-Agent."""
+
+
+class BeliThrottledError(BeliError):
+    """HTTP 429, or a 503 from one of the known-flaky endpoints."""
+
+
+class BeliContractError(BeliError):
+    """The response did not match the shape we reverse-engineered.
+
+    Raised instead of coercing, because a silently-changed shape would
+    otherwise surface much later as a wrong or incomplete export.
+    """

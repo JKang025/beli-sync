@@ -1,0 +1,16 @@
+# Credentials — never commit. Token file is chmod 0600 at runtime.
+.beli-tokens.json
+.env
+
+# Exported account data: the full rating history is personal.
+data/
+
+# Reference clones studied during reverse-engineering confirmation.
+reference/
+
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/

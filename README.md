@@ -1,0 +1,96 @@
+# belisync
+
+Reads a [Beli](https://beliapp.com) account through its unofficial API and
+exports rated places as a stable JSON artifact — the first stage of syncing
+Beli ratings into a Google Maps saved list.
+
+Beli has no public API. Everything here comes from community reverse
+engineering, cross-checked against two independent efforts that agree on the
+host split and the auth shape:
+[ProjectBarks/beli-api](https://github.com/ProjectBarks/beli-api) (from
+observed app traffic, MIT, OpenAPI 3.1, 140 operations) and
+[jcjc-dev/beli-mcp](https://github.com/jcjc-dev/beli-mcp) (from the Android
+app). A third, [clementou/restaurants](https://github.com/clementou/restaurants),
+is a working Python implementation of the same read path.
+
+This package is **read-only**. It never ranks, bookmarks, follows or posts.
+
+## Quick start
+
+```bash
+uv sync
+```
+
+Credentials come from the environment, are used once, and are never written to
+disk — only the resulting tokens are stored, owner-readable only:
+
+```bash
+export BELI_EMAIL='you@example.com'   # or BELI_PHONE='+14155551234'
+export BELI_PASSWORD='...'
+uv run belisync login
+```
+
+Then confirm the reverse-engineered contract still holds against your account:
+
+```bash
+uv run belisync verify
+```
+
+`verify` exercises every endpoint this package depends on, writes raw responses
+to `data/raw/` for schema inspection, and reports Google Place ID coverage.
+Later runs need only `uv run belisync pull`.
+
+## The confirmed contract
+
+| Concern | Finding |
+|---|---|
+| Auth host | `backoffice-service-onboarding-t57o3dxfca-nn.a.run.app` |
+| Read host | `backoffice-service-t57o3dxfca-nn.a.run.app` |
+| Auth | SimpleJWT. `POST /api/token/` with `{email\|phone_no, password}` → `{access, refresh}`. No app secret. |
+| Access token | 20 minutes, `Authorization: Bearer <access>` |
+| Refresh token | 7 days, **not rotated** — one login covers a week of unattended runs |
+| Account UUID | the access token's `user_id` claim, so no profile call is needed |
+| Mandatory headers | `Origin` (value unvalidated) **and** a browser-like `User-Agent`. Omit either → `403`. |
+| Trailing slashes | mandatory on every path |
+| Throttle | space requests ~400ms apart; rapid repeated logins are throttled |
+| Rankings | `GET /api/get-ranking/?user=<uuid>&category=<code>`; `category` required |
+| Categories | `RES`, `COF`, `DES`, `BAR`, `BAK` — no endpoint lists them |
+| Bookmarks | `GET /api/get-bookmark/`, no parameters, scoped to the token |
+| Pagination | DRF-shaped but inconsistent: sometimes `{count, next, previous, results}`, sometimes `{results}` alone with everything inlined. Both are handled. |
+| Known flaky | `/api/followers/` and `/api/average-score/` 503 intermittently |
+
+### The finding that matters most
+
+Beli's `Business` records carry a **`place_id`** field — a Google Place ID,
+which Beli itself uses to build `google.com/maps/search/?...&query_place_id=`
+links. Where it is populated, the Beli → Google identity is already resolved
+upstream and needs no matching at all. It is nullable, so `verify` measures
+coverage rather than assuming it; whatever is left over is the real scope of
+the entity-resolution problem.
+
+## Layout
+
+```
+src/belisync/
+  config.py      hosts, mandatory headers, category codes, token TTLs
+  errors.py      auth / forbidden / throttled / contract-changed
+  transport.py   throttled httpx client, header injection, status→error mapping
+  auth.py        TokenPair, JWT claim read, 0600 atomic token storage
+  models.py      Beli-shaped models (tolerant) → RankedPlace (closed contract)
+  client.py      token lifecycle, pagination, normalization
+  cli.py         login / verify / pull
+```
+
+`Business` and `RankingEntry` mirror Beli's wire format and keep unknown extra
+fields, so a schema change shows up in the raw dumps instead of vanishing.
+`RankedPlace` is the opposite — a closed shape later stages depend on. The
+boundary between their shape and ours is deliberately one hop.
+
+## Caveats
+
+- **Unofficial.** Endpoints can change without notice. A failed run usually
+  means Beli changed something, not that your account is wrong.
+- **ToS gray area.** Your own credentials against undocumented endpoints.
+  Fine for personal use; not a basis for a product.
+- `data/` holds your full rating history and is gitignored. Raw dumps are
+  written `0700`.
