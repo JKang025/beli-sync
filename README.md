@@ -31,6 +31,32 @@ BELI_EMAIL=you@example.com     # or BELI_PHONE=+14155551234
 BELI_PASSWORD=...
 ```
 
+### If password login is rejected
+
+`detail='No active account found with the given credentials'` is Django
+SimpleJWT's generic failure — it means the same thing for a wrong password and
+for an unrecognised identifier, so it does not tell you which. Try in order:
+
+1. **Phone, in E.164.** Two of the three reference implementations report that
+   phone is the only identifier Beli's login serializer honours
+   (`beli-mcp`'s schema rejects email outright). Malformed numbers are caught
+   locally so they cost no login attempt.
+2. **A refresh token captured from the app.** Beli onboards by phone and SMS
+   code, so an account may simply have no password grant — correct credentials
+   would still be rejected. Capture one instead:
+
+   - run the Beli app through [mitmproxy](https://mitmproxy.org) (an Android
+     emulator started with `-writable-system` so the CA can be installed as a
+     *system* certificate — apps targeting API 24+ do not trust user CAs),
+   - sign in and find `POST /api/token/` in the flow list,
+   - copy `refresh` from the response body into `BELI_REFRESH_TOKEN` in `.env`.
+
+   It is valid for 7 days and works identically to a minted one. Beli's client
+   is a Capacitor webview, so its traffic is plain JSON with no certificate
+   pinning observed.
+
+Beli throttles repeated logins, so wait between attempts rather than looping.
+
 Then run the one-shot confirmation script:
 
 ```bash

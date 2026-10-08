@@ -106,3 +106,44 @@ def test_env_credentials_require_both_identifier_and_password(
 def test_phone_login_body_uses_phone_no_field() -> None:
     credentials = PasswordCredentials(password="p", phone_no="+14155551234")
     assert credentials.to_login_body() == {"phone_no": "+14155551234", "password": "p"}
+
+
+def test_phone_punctuation_is_stripped_before_validation() -> None:
+    from belisync.auth import normalize_e164
+
+    assert normalize_e164("+1 (415) 555-1234") == "+14155551234"
+    assert normalize_e164("  +14155551234  ") == "+14155551234"
+
+
+def test_phone_without_country_code_prefix_is_rejected() -> None:
+    """Catching this locally avoids spending one of Beli's throttled logins."""
+    from belisync.auth import normalize_e164
+
+    assert normalize_e164("4155551234") is None
+    assert normalize_e164("+0155551234") is None
+    assert normalize_e164("not a phone") is None
+
+
+def test_malformed_phone_in_env_raises_rather_than_being_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from belisync.auth import CredentialConfigError
+
+    monkeypatch.delenv("BELI_EMAIL", raising=False)
+    monkeypatch.setenv("BELI_PHONE", "4155551234")
+    monkeypatch.setenv("BELI_PASSWORD", "p")
+    with pytest.raises(CredentialConfigError, match="E.164"):
+        credentials_from_env()
+
+
+def test_phone_takes_precedence_over_email_when_both_are_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phone is the identifier two of three references say actually works."""
+    monkeypatch.setenv("BELI_EMAIL", "you@example.com")
+    monkeypatch.setenv("BELI_PHONE", "+14155551234")
+    monkeypatch.setenv("BELI_PASSWORD", "p")
+
+    credentials = credentials_from_env()
+    assert credentials is not None
+    assert credentials.to_login_body() == {"phone_no": "+14155551234", "password": "p"}

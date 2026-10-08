@@ -22,7 +22,15 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from belisync.auth import PasswordCredentials, TokenPair, credentials_from_env, read_tokens, write_tokens
+from belisync.auth import (
+    CredentialConfigError,
+    PasswordCredentials,
+    TokenPair,
+    credentials_from_env,
+    read_tokens,
+    refresh_token_from_env,
+    write_tokens,
+)
 from belisync.client import BeliClient
 from belisync.config import DEFAULT_TOKEN_PATH
 from belisync.env import load_env_file
@@ -48,13 +56,25 @@ def authenticate(transport: ThrottledTransport, token_path: Path) -> BeliClient:
             print(f"Reusing stored refresh token from {token_path}")
             return client
         except BeliAuthError:
-            print(f"Stored refresh token in {token_path} is dead; logging in again")
+            print(f"Stored refresh token in {token_path} is dead; trying other credentials")
 
-    credentials: PasswordCredentials | None = credentials_from_env()
+    # A token captured from the app bypasses password login entirely, which
+    # matters for accounts that never had a password to begin with.
+    seeded: TokenPair | None = refresh_token_from_env()
+    if seeded is not None:
+        seeded_client = BeliClient(transport, tokens=seeded)
+        seeded_client.refresh()
+        print("Authenticated with BELI_REFRESH_TOKEN from the environment")
+        return seeded_client
+
+    try:
+        credentials: PasswordCredentials | None = credentials_from_env()
+    except CredentialConfigError as error:
+        raise SystemExit(str(error)) from None
     if credentials is None:
         raise SystemExit(
             "No credentials found. Create a .env file containing:\n"
-            "  BELI_EMAIL=you@example.com     # or BELI_PHONE=+14155551234\n"
+            "  BELI_PHONE=+14155551234        # or BELI_EMAIL=you@example.com\n"
             "  BELI_PASSWORD=...\n"
             "See .env.example."
         )

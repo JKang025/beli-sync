@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass
@@ -140,6 +141,23 @@ def write_tokens(path: Path, tokens: TokenPair) -> None:
             temporary_path.unlink()
 
 
+# Beli's login serializer wants E.164: a leading "+", a country code starting
+# 1-9, then national digits. Both independent reverse-engineering efforts agree
+# on the format even though they disagree on whether email is accepted at all.
+E164_PATTERN: Final = re.compile(r"^\+[1-9][0-9]{6,14}$")
+_PHONE_PUNCTUATION: Final = re.compile(r"[\s().\-]")
+
+
+def normalize_e164(raw_phone: str) -> str | None:
+    """Strip common punctuation from a phone number and validate it as E.164.
+
+    Returns None when the result is not E.164, so a malformed number fails
+    locally instead of spending one of Beli's throttled login attempts.
+    """
+    stripped: str = _PHONE_PUNCTUATION.sub("", raw_phone.strip())
+    return stripped if E164_PATTERN.match(stripped) else None
+
+
 @dataclass(frozen=True)
 class PasswordCredentials:
     """A one-shot login credential. Built from the environment, never persisted."""
@@ -149,24 +167,62 @@ class PasswordCredentials:
     phone_no: str | None = None
 
     def to_login_body(self) -> dict[str, str]:
-        """Beli accepts either `email` or `phone_no` alongside `password`."""
+        """Beli accepts either `email` or `phone_no` alongside `password`.
+
+        Phone is tried first when both are present: two of the three reference
+        implementations report that phone is the only identifier the serializer
+        actually honours, so it is the likelier of the two to work.
+        """
         identifier: dict[str, str] = (
-            {"email": self.email} if self.email else {"phone_no": self.phone_no or ""}
+            {"phone_no": self.phone_no} if self.phone_no else {"email": self.email or ""}
         )
         return {**identifier, "password": self.password}
 
 
-def credentials_from_env() -> PasswordCredentials | None:
-    """Read login credentials from BELI_EMAIL / BELI_PHONE + BELI_PASSWORD.
+class CredentialConfigError(Exception):
+    """The credentials in the environment are present but unusable as written."""
 
-    Returns None when no password is set, so callers can fall back to an
-    interactive prompt rather than failing.
+
+def refresh_token_from_env() -> TokenPair | None:
+    """Build a token pair from BELI_REFRESH_TOKEN, skipping password login.
+
+    This is the escape hatch for an account that has no password — Beli
+    onboards by phone and SMS code, so `/api/token/` can reject credentials
+    that are perfectly correct simply because no password grant exists. A
+    refresh token captured from the app's own traffic works identically to one
+    minted by login, and is valid for 7 days.
+
+    `fetched_at` is 0.0 deliberately: the token's real age is unknown, so the
+    client refreshes it on first use rather than assuming it is warm.
+    """
+    refresh: str | None = os.environ.get("BELI_REFRESH_TOKEN")
+    if not refresh:
+        return None
+    # The access token is minted by the first refresh; a placeholder here would
+    # fail JWT claim extraction, so an empty string makes the gap explicit.
+    return TokenPair(access="", refresh=refresh.strip(), fetched_at=0.0)
+
+
+def credentials_from_env() -> PasswordCredentials | None:
+    """Read login credentials from BELI_PHONE / BELI_EMAIL + BELI_PASSWORD.
+
+    Returns None when nothing usable is configured, so callers can fall back to
+    an interactive prompt. Raises `CredentialConfigError` when a value is set
+    but malformed, which is a mistake worth reporting rather than ignoring.
     """
     password: str | None = os.environ.get("BELI_PASSWORD")
     if not password:
         return None
+
     email: str | None = os.environ.get("BELI_EMAIL") or None
-    phone_no: str | None = os.environ.get("BELI_PHONE") or None
-    if not email and not phone_no:
+    raw_phone: str | None = os.environ.get("BELI_PHONE") or None
+    normalized_phone: str | None = normalize_e164(raw_phone) if raw_phone else None
+
+    if raw_phone and normalized_phone is None:
+        raise CredentialConfigError(
+            "BELI_PHONE is not a valid E.164 number. Use a leading + and country "
+            "code with no other characters, e.g. BELI_PHONE=+14155551234."
+        )
+    if not email and not normalized_phone:
         return None
-    return PasswordCredentials(password=password, email=email, phone_no=phone_no)
+    return PasswordCredentials(password=password, email=email, phone_no=normalized_phone)

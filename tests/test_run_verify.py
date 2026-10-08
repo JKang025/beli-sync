@@ -117,3 +117,24 @@ def test_missing_credentials_exits_with_guidance(
 
     with pytest.raises(SystemExit, match="BELI_EMAIL"):
         run_verify.main()
+
+
+@respx.mock
+def test_refresh_token_from_env_bypasses_password_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An account with no password can still be read from a captured token."""
+    monkeypatch.chdir(tmp_path)
+    for name in ("BELI_EMAIL", "BELI_PHONE", "BELI_PASSWORD"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BELI_REFRESH_TOKEN", "captured-from-the-app")
+    mock_whole_backend(place_ids=["ChIJ_a"])
+
+    assert run_verify.main() == 0
+
+    output: str = capsys.readouterr().out
+    assert "Authenticated with BELI_REFRESH_TOKEN" in output
+    assert "google_place_id present: 1/1 (100.0%)" in output
+    # Login must not have been attempted at all.
+    login_route = respx.routes[0]
+    assert login_route.call_count == 0

@@ -18,6 +18,7 @@ from typing import Annotated
 import typer
 
 from .auth import (
+    CredentialConfigError,
     PasswordCredentials,
     TokenPair,
     credentials_from_env,
@@ -87,7 +88,10 @@ def login(tokens: TokenPathOption = DEFAULT_TOKEN_PATH) -> None:
     or an interactive prompt. The password is used once and never written to
     disk; only the resulting tokens are stored, owner-readable only.
     """
-    from_env: PasswordCredentials | None = credentials_from_env()
+    try:
+        from_env: PasswordCredentials | None = credentials_from_env()
+    except CredentialConfigError as error:
+        raise typer.BadParameter(str(error)) from None
     credentials: PasswordCredentials = from_env or _prompt_for_credentials()
 
     with ThrottledTransport() as transport:
@@ -97,14 +101,15 @@ def login(tokens: TokenPathOption = DEFAULT_TOKEN_PATH) -> None:
             minted: TokenPair = client.login(credentials)
         except BeliError as error:
             typer.secho(f"Login failed ({identifier_kind}): {error}", fg=typer.colors.RED, err=True)
-            if credentials.email:
-                # Beli onboarding is phone-first, and the one working reference
-                # implementation sends phone_no exclusively, so email may simply
-                # not be a usable login identifier for this account.
+            if not credentials.phone_no:
+                # Two of the three reference implementations report that phone is
+                # the only identifier Beli's login serializer honours.
                 typer.secho(
-                    "\nBeli signs up by phone number. If this account was created "
-                    "with a phone, swap BELI_EMAIL for BELI_PHONE in .env:\n"
+                    "\nTwo of three reference implementations say Beli logs in by "
+                    "phone only. Set BELI_PHONE in .env (it takes precedence):\n"
                     "  BELI_PHONE=+14155551234\n"
+                    "If phone also fails, this account probably has no password set "
+                    "-- see the mitmproxy fallback in the README.\n"
                     "Beli throttles repeated logins, so wait a moment before retrying.",
                     fg=typer.colors.YELLOW,
                     err=True,
