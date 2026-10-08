@@ -19,26 +19,36 @@ This package is **read-only**. It never ranks, bookmarks, follows or posts.
 
 ```bash
 uv sync
+cp .env.example .env
 ```
 
-Credentials come from the environment, are used once, and are never written to
-disk — only the resulting tokens are stored, owner-readable only:
+Put one identifier and your password in `.env` (gitignored). Beli is app-only,
+so there is no session token to borrow — these are real account credentials.
+The password is used once to mint tokens and is never written to disk.
+
+```
+BELI_EMAIL=you@example.com     # or BELI_PHONE=+14155551234
+BELI_PASSWORD=...
+```
+
+Then run the one-shot confirmation script:
 
 ```bash
-export BELI_EMAIL='you@example.com'   # or BELI_PHONE='+14155551234'
-export BELI_PASSWORD='...'
-uv run belisync login
+uv run python run_verify.py
 ```
 
-Then confirm the reverse-engineered contract still holds against your account:
+It loads `.env`, logs in, calls every endpoint the pipeline depends on, prints
+a report, and writes `data/beli_ranked.json` plus raw responses to `data/raw/`
+for schema inspection. After the first run, `.beli-tokens.json` holds a refresh
+token good for ~7 days, so later runs never touch the password.
+
+The same thing is available as subcommands, which also read `.env`:
 
 ```bash
-uv run belisync verify
+uv run belisync login    # mint tokens
+uv run belisync verify   # confirm the contract + coverage report
+uv run belisync pull     # export only, no report
 ```
-
-`verify` exercises every endpoint this package depends on, writes raw responses
-to `data/raw/` for schema inspection, and reports Google Place ID coverage.
-Later runs need only `uv run belisync pull`.
 
 ## The confirmed contract
 
@@ -71,13 +81,16 @@ the entity-resolution problem.
 ## Layout
 
 ```
+run_verify.py          one-shot confirmation script (reads .env)
 src/belisync/
   config.py      hosts, mandatory headers, category codes, token TTLs
   errors.py      auth / forbidden / throttled / contract-changed
+  env.py         .env loading; real environment takes precedence
   transport.py   throttled httpx client, header injection, status→error mapping
   auth.py        TokenPair, JWT claim read, 0600 atomic token storage
   models.py      Beli-shaped models (tolerant) → RankedPlace (closed contract)
   client.py      token lifecycle, pagination, normalization
+  verification.py  endpoint sweep, coverage report, artifact writing
   cli.py         login / verify / pull
 ```
 
@@ -94,3 +107,16 @@ boundary between their shape and ours is deliberately one hop.
   Fine for personal use; not a basis for a product.
 - `data/` holds your full rating history and is gitignored. Raw dumps are
   written `0700`.
+- `.env` and `.beli-tokens.json` are gitignored; the token file is written
+  `0600` and replaced atomically.
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+46 tests, no network. They cover the status-to-error mapping, the
+refresh-and-retry-once path, both pagination envelopes, the short-read guard,
+refusal to follow an off-host pagination URL, `.env` precedence, and an
+end-to-end run of `run_verify.py` against a mocked backend.
