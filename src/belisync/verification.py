@@ -28,6 +28,7 @@ from typing import Any
 
 from .client import BeliClient, to_ranked_places
 from .config import CATEGORY_LABELS
+from .errors import BeliContractError
 from .models import RankedPlace
 
 # Raw dumps contain the account's full rating history, so the directory is
@@ -47,10 +48,13 @@ class VerificationReport:
     account_uuid: str
     profile_field_count: int
     rated_by_category: dict[str, int]
-    bookmark_count: int
+    # None when the bookmark endpoint failed; `bookmark_error` says why.
+    # Bookmarks are informational only — the sync reads ratings, not bookmarks.
+    bookmark_count: int | None
     places: list[RankedPlace] = field(repr=False)
     raw_by_category: dict[str, list[dict[str, Any]]] = field(repr=False)
     raw_bookmarks: list[dict[str, Any]] = field(repr=False)
+    bookmark_error: str | None = None
 
     @property
     def total_rated(self) -> int:
@@ -91,7 +95,7 @@ def run_verification(client: BeliClient) -> VerificationReport:
     raw_by_category: dict[str, list[dict[str, Any]]] = {
         category: client.raw_rankings(category) for category in CATEGORY_LABELS
     }
-    raw_bookmarks: list[dict[str, Any]] = client.raw_bookmarks()
+    raw_bookmarks, bookmark_error = _bookmarks_best_effort(client)
     places: list[RankedPlace] = to_ranked_places(raw_by_category)
 
     return VerificationReport(
@@ -100,11 +104,25 @@ def run_verification(client: BeliClient) -> VerificationReport:
         rated_by_category={
             category: len(rows) for category, rows in raw_by_category.items()
         },
-        bookmark_count=len(raw_bookmarks),
+        bookmark_count=None if bookmark_error else len(raw_bookmarks),
         places=places,
         raw_by_category=raw_by_category,
         raw_bookmarks=raw_bookmarks,
+        bookmark_error=bookmark_error,
     )
+
+
+def _bookmarks_best_effort(client: BeliClient) -> tuple[list[dict[str, Any]], str | None]:
+    """Fetch bookmarks, reporting a contract failure instead of raising it.
+
+    Only `BeliContractError` is absorbed — that is how the known-broken
+    /api/get-bookmark/ fails. Auth and throttling errors still propagate,
+    because they would break the ranking calls the sync actually needs.
+    """
+    try:
+        return client.raw_bookmarks(), None
+    except BeliContractError as error:
+        return [], str(error)
 
 
 def write_artifacts(report: VerificationReport, out: Path, dump_raw: bool) -> list[Path]:
@@ -124,7 +142,8 @@ def write_artifacts(report: VerificationReport, out: Path, dump_raw: bool) -> li
         raw_dir.mkdir(parents=True, exist_ok=True)
         for category, rows in report.raw_by_category.items():
             _write_json(raw_dir / f"ranking_{category}.json", rows)
-        _write_json(raw_dir / "bookmarks.json", report.raw_bookmarks)
+        if report.bookmark_error is None:
+            _write_json(raw_dir / "bookmarks.json", report.raw_bookmarks)
         os.chmod(raw_dir, RAW_DUMP_DIR_MODE)
         written.append(raw_dir)
 
@@ -152,7 +171,12 @@ def render_report(report: VerificationReport) -> list[str]:
     lines += [
         "",
         "Bookmarks",
-        f"  /api/get-bookmark/: {report.bookmark_count} want-to-try",
+        (
+            f"  /api/get-bookmark/: {report.bookmark_count} want-to-try"
+            if report.bookmark_error is None
+            else f"  /api/get-bookmark/: unavailable (not needed for the sync) — "
+            f"{report.bookmark_error}"
+        ),
         "",
         "Field coverage",
     ]

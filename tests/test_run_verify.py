@@ -30,7 +30,9 @@ def project_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def mock_whole_backend(*, place_ids: list[str | None]) -> None:
+def mock_whole_backend(
+    *, place_ids: list[str | None], bookmark_response: httpx.Response | None = None
+) -> None:
     """Stand up every endpoint the script calls.
 
     Only the RES category returns rows; the other four return empty, which is
@@ -48,7 +50,7 @@ def mock_whole_backend(*, place_ids: list[str | None]) -> None:
         return_value=httpx.Response(200, json={"uuid": "uuid-1", "username": "someone"})
     )
     respx.get(f"{API_HOST}/api/get-bookmark/").mock(
-        return_value=httpx.Response(200, json={"results": [{"id": 99}]})
+        return_value=bookmark_response or httpx.Response(200, json={"results": [{"id": 99}]})
     )
 
     rated_rows = [
@@ -138,3 +140,26 @@ def test_refresh_token_from_env_bypasses_password_login(
     # Login must not have been attempted at all.
     login_route = respx.routes[0]
     assert login_route.call_count == 0
+
+
+@respx.mock
+def test_broken_bookmark_endpoint_does_not_fail_the_run(
+    project_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Mirrors the live API: /api/get-bookmark/ answers 400 "No identifier".
+
+    The sync reads ratings, not bookmarks, so this must degrade to a note in
+    the report rather than failing verification outright.
+    """
+    mock_whole_backend(
+        place_ids=["ChIJ_a", "ChIJ_b"],
+        bookmark_response=httpx.Response(400, text="No identifier"),
+    )
+
+    assert run_verify.main() == 0
+
+    output: str = capsys.readouterr().out
+    assert "unavailable (not needed for the sync)" in output
+    assert "No identifier" in output
+    assert "google_place_id present: 2/2 (100.0%)" in output
+    assert not (project_dir / "data" / "raw" / "bookmarks.json").exists()

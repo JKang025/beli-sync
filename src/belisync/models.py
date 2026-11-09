@@ -10,7 +10,7 @@ Flow of a single rated restaurant through this module
 carry unknown extra fields, because the API is unofficial and gains fields
 without warning; keeping them means a schema change shows up in our raw dumps
 instead of being silently dropped. `RankedPlace` is the opposite: a closed,
-stable shape that downstream stages (place resolution, Maps writes) depend on.
+stable shape that downstream consumers (the Google Maps web agent) depend on.
 The boundary between "their shape" and "our shape" is deliberately one hop.
 """
 
@@ -97,9 +97,11 @@ class ResultsPage(BaseModel):
 class RankedPlace(BaseModel):
     """A rated venue in our own flattened, validated shape.
 
-    This is the hand-off artifact for the rest of the pipeline: one row per
-    (venue, category), carrying everything needed to find the place on Google
-    Maps and nothing that identifies the account or its visit history.
+    This is the hand-off artifact consumed by the separate Google Maps web
+    agent: one row per (venue, category), carrying everything needed to find
+    the place and nothing that identifies the account or its visit history.
+    A venue rated in two categories appears twice with the same
+    `google_place_id`, so consumers keying by place must dedupe.
 
     `rank` is derived, not fetched — Beli returns scores, and position within a
     category is computed by sorting. `google_place_id` being non-None is the

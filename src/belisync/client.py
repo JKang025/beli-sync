@@ -144,7 +144,14 @@ class BeliClient:
         return collected
 
     def raw_bookmarks(self) -> list[dict[str, Any]]:
-        """The want-to-try list. Takes no parameters; scoped to the bearer token."""
+        """The want-to-try list.
+
+        Currently broken against the live API: both references document this
+        as parameterless, but a bare GET returns 400 "No identifier", and
+        `?user=<uuid>` returns 405. The right identifier is still unknown, and
+        the sync does not depend on bookmarks, so callers treat failure here as
+        non-fatal.
+        """
         page: ResultsPage = _parse_page(self._get(API_HOST + BOOKMARK_PATH))
         return list(page.results)
 

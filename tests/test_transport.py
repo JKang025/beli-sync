@@ -9,6 +9,7 @@ import respx
 from belisync.config import API_HOST, REQUIRED_ORIGIN
 from belisync.errors import (
     BeliAuthError,
+    BeliBadRequestError,
     BeliContractError,
     BeliForbiddenError,
     BeliThrottledError,
@@ -46,7 +47,7 @@ def test_request_sends_origin_and_user_agent() -> None:
     ("status", "expected"),
     [
         (401, BeliAuthError),
-        (400, BeliAuthError),
+        (400, BeliBadRequestError),
         (403, BeliForbiddenError),
         (429, BeliThrottledError),
         (503, BeliThrottledError),
@@ -98,3 +99,30 @@ def test_auth_error_does_not_leak_other_body_fields() -> None:
     assert "nope" in message
     assert "someone@example.com" not in message
     assert "+1555" not in message
+
+
+@respx.mock
+def test_bad_request_is_not_an_auth_error() -> None:
+    """A 400 means wrong parameters; treating it as auth sent us hunting passwords."""
+    respx.get(f"{API_HOST}/api/get-bookmark/").mock(
+        return_value=httpx.Response(400, text="No identifier")
+    )
+    with ThrottledTransport() as transport:
+        with pytest.raises(BeliBadRequestError) as caught:
+            transport.request_json("GET", f"{API_HOST}/api/get-bookmark/", bearer_token="t")
+
+    assert not isinstance(caught.value, BeliAuthError)
+    assert "No identifier" in str(caught.value)
+
+
+@respx.mock
+def test_long_plain_text_error_body_is_withheld() -> None:
+    """A long non-JSON body might be content rather than a message; keep it out."""
+    respx.get(f"{API_HOST}/api/get-bookmark/").mock(
+        return_value=httpx.Response(400, text="x" * 500)
+    )
+    with ThrottledTransport() as transport:
+        with pytest.raises(BeliBadRequestError) as caught:
+            transport.request_json("GET", f"{API_HOST}/api/get-bookmark/", bearer_token="t")
+
+    assert "xxxx" not in str(caught.value)

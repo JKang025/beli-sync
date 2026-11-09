@@ -23,12 +23,15 @@ from .config import (
 )
 from .errors import (
     BeliAuthError,
+    BeliBadRequestError,
     BeliContractError,
     BeliForbiddenError,
     BeliThrottledError,
 )
 
 REQUEST_TIMEOUT_SECONDS: Final = 30.0
+# Longest bare-text error body we are willing to echo into an exception.
+PLAIN_TEXT_ERROR_CAP: Final = 120
 
 
 def browser_headers(bearer_token: str | None = None) -> dict[str, str]:
@@ -119,7 +122,11 @@ def _server_detail(response: httpx.Response) -> str:
     try:
         body: Any = response.json()
     except ValueError:
-        return ""
+        # Some Beli errors are bare text ("No identifier"). A short plain-text
+        # error body is a message, not data, so it is shown; anything longer
+        # than the cap is withheld rather than truncated mid-content.
+        text: str = response.text.strip()
+        return f" Beli said: {text!r}" if 0 < len(text) <= PLAIN_TEXT_ERROR_CAP else ""
     if not isinstance(body, dict):
         return ""
     fields: list[str] = [
@@ -133,10 +140,13 @@ def _server_detail(response: httpx.Response) -> str:
 def _decode_or_raise(response: httpx.Response) -> dict[str, Any]:
     """Map a response to JSON, or to the error type its status implies."""
     status: int = response.status_code
-    if status in (400, 401):
+    if status == 401:
         raise BeliAuthError(
-            f"HTTP {status}: credentials or refresh token rejected."
-            f"{_server_detail(response)}"
+            f"HTTP 401: credentials or refresh token rejected.{_server_detail(response)}"
+        )
+    if status == 400:
+        raise BeliBadRequestError(
+            f"HTTP 400: Beli rejected the request's parameters.{_server_detail(response)}"
         )
     if status == 403:
         raise BeliForbiddenError(

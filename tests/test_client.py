@@ -199,3 +199,20 @@ def test_normalization_preserves_place_id_and_drops_bad_coordinates() -> None:
 def test_unexpected_ranking_row_shape_is_an_error() -> None:
     with pytest.raises(BeliContractError):
         to_ranked_places({"RES": [{"id": 1, "category": "RES"}]})
+
+
+@respx.mock
+def test_bad_request_does_not_trigger_a_token_refresh() -> None:
+    """Refreshing cannot fix wrong parameters, so a 400 must not spend a refresh."""
+    respx.get(f"{API_HOST}/api/get-bookmark/").mock(
+        return_value=httpx.Response(400, text="No identifier")
+    )
+    refresh_route = respx.post(f"{ONBOARD_HOST}/api/token/refresh/").mock(
+        return_value=httpx.Response(200, json={"access": make_access_token("uuid-1")})
+    )
+    from belisync.errors import BeliBadRequestError
+
+    with ThrottledTransport() as transport, pytest.raises(BeliBadRequestError):
+        fresh_client(transport).raw_bookmarks()
+
+    assert refresh_route.call_count == 0

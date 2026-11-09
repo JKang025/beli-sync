@@ -1,8 +1,10 @@
 # belisync
 
 Reads a [Beli](https://beliapp.com) account through its unofficial API and
-exports rated places as a stable JSON artifact — the first stage of syncing
-Beli ratings into a Google Maps saved list.
+exports rated places as a stable JSON artifact.
+
+Scope is Beli extraction only. Writing to Google Maps is handled by a separate
+web agent that consumes `data/beli_ranked.json`; nothing here talks to Google.
 
 Beli has no public API. Everything here comes from community reverse
 engineering, cross-checked against two independent efforts that agree on the
@@ -82,7 +84,7 @@ uv run belisync pull     # export only, no report
 |---|---|
 | Auth host | `backoffice-service-onboarding-t57o3dxfca-nn.a.run.app` |
 | Read host | `backoffice-service-t57o3dxfca-nn.a.run.app` |
-| Auth | SimpleJWT. `POST /api/token/` with `{email\|phone_no, password}` → `{access, refresh}`. No app secret. |
+| Auth | SimpleJWT. `POST /api/token/` with `{email\|phone_no, password}` → `{access, refresh}`. No app secret. **Email login confirmed live**, despite `beli-mcp` claiming phone-only. |
 | Access token | 20 minutes, `Authorization: Bearer <access>` |
 | Refresh token | 7 days, **not rotated** — one login covers a week of unattended runs |
 | Account UUID | the access token's `user_id` claim, so no profile call is needed |
@@ -91,18 +93,23 @@ uv run belisync pull     # export only, no report
 | Throttle | space requests ~400ms apart; rapid repeated logins are throttled |
 | Rankings | `GET /api/get-ranking/?user=<uuid>&category=<code>`; `category` required |
 | Categories | `RES`, `COF`, `DES`, `BAR`, `BAK` — no endpoint lists them |
-| Bookmarks | `GET /api/get-bookmark/`, no parameters, scoped to the token |
-| Pagination | DRF-shaped but inconsistent: sometimes `{count, next, previous, results}`, sometimes `{results}` alone with everything inlined. Both are handled. |
+| Bookmarks | `GET /api/get-bookmark/` — **broken live**: bare GET → `400 No identifier`, `?user=<uuid>` → `405`. Both references document it as parameterless. Treated as non-fatal. |
+| Pagination | `/api/get-ranking/` returns `{results}` alone, everything inlined — **395 rows in one response, live**, no `count` or `next`. The full DRF envelope is still handled in case it appears. |
 | Known flaky | `/api/followers/` and `/api/average-score/` 503 intermittently |
 
-### The finding that matters most
+### Live verification (2026-11-08)
 
-Beli's `Business` records carry a **`place_id`** field — a Google Place ID,
-which Beli itself uses to build `google.com/maps/search/?...&query_place_id=`
-links. Where it is populated, the Beli → Google identity is already resolved
-upstream and needs no matching at all. It is nullable, so `verify` measures
-coverage rather than assuming it; whatever is left over is the real scope of
-the entity-resolution problem.
+Against a real account with 575 ratings across all five categories:
+
+- **575/575 carry a Google Place ID** (`place_id`, all `ChIJ…`-shaped), and
+  575/575 carry valid coordinates. Beli resolves the Google identity upstream,
+  so a consumer needs no place matching at all.
+- 574 unique places — one venue is rated under two categories (`BAK` + `COF`).
+  Consumers keying by place should dedupe on `google_place_id`.
+- Business `status` includes `CLOSED_PERMANENTLY` (31) and
+  `CLOSED_TEMPORARILY` (4); consumers may want to filter or flag these.
+- `visit_dates` is empty on every row; notes are not part of the ranking
+  payload (Beli stores them in a separate field table).
 
 ## Layout
 
