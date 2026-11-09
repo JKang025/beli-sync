@@ -19,7 +19,7 @@ from belisync.auth import (
 )
 from belisync.config import ACCESS_TOKEN_TTL_SECONDS
 from belisync.errors import BeliContractError
-from tests.conftest import make_access_token
+from tests.factories import make_access_token
 
 
 def test_user_id_comes_from_the_jwt_claim() -> None:

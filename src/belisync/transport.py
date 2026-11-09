@@ -27,6 +27,7 @@ from .errors import (
     BeliContractError,
     BeliForbiddenError,
     BeliThrottledError,
+    BeliUnreachableError,
 )
 
 REQUEST_TIMEOUT_SECONDS: Final = 30.0
@@ -97,13 +98,18 @@ class ThrottledTransport:
     ) -> dict[str, Any]:
         """Issue one throttled request and return its decoded JSON object."""
         self._wait_for_slot()
-        response: httpx.Response = self._client.request(
-            method,
-            url,
-            headers=browser_headers(bearer_token),
-            params=params,
-            json=json_body,
-        )
+        try:
+            response: httpx.Response = self._client.request(
+                method,
+                url,
+                headers=browser_headers(bearer_token),
+                params=params,
+                json=json_body,
+            )
+        except httpx.TransportError as exc:
+            raise BeliUnreachableError(
+                f"Could not reach Beli ({type(exc).__name__}). Check the network connection."
+            ) from exc
         return _decode_or_raise(response)
 
 

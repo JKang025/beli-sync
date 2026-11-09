@@ -30,6 +30,7 @@ import re
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final
 
@@ -53,6 +54,22 @@ class TokenPair:
         return _jwt_claim(self.access, "user_id")
 
     @property
+    def refresh_expires_at(self) -> datetime | None:
+        """When the session dies for good, from the refresh token's `exp`.
+
+        Beli's refresh token is a JWT with a 7-day absolute lifetime that use
+        never extends, so this is the moment a password login becomes
+        unavoidable. None if the token carries no readable expiry.
+        """
+        try:
+            expiry: Any = _jwt_payload(self.refresh).get("exp")
+        except BeliContractError:
+            return None
+        if not isinstance(expiry, (int, float)):
+            return None
+        return datetime.fromtimestamp(expiry, tz=timezone.utc)
+
+    @property
     def is_access_probably_expired(self) -> bool:
         """True once the access token is close enough to its TTL to refresh.
 
@@ -63,24 +80,31 @@ class TokenPair:
         return age_seconds > (ACCESS_TOKEN_TTL_SECONDS - REFRESH_SAFETY_MARGIN_SECONDS)
 
 
-def _jwt_claim(access_token: str, claim: str) -> str:
-    """Read one claim from a JWT payload without verifying the signature.
+def _jwt_payload(token: str) -> dict[str, Any]:
+    """Decode a JWT payload without verifying the signature.
 
-    Verification is the server's job; we only need the `user_id` the server
-    already put there. Signature checking would require Beli's key, which we
-    do not have and do not need.
+    Verification is the server's job; we only read claims the server already
+    put there. Signature checking would need Beli's key, which we neither
+    have nor need.
     """
-    segments: list[str] = access_token.split(".")
+    segments: list[str] = token.split(".")
     if len(segments) != 3:
-        raise BeliContractError("Access token is not a three-segment JWT")
+        raise BeliContractError("Token is not a three-segment JWT")
     # base64url payloads arrive unpadded; "===" is always enough padding and
     # Python ignores the excess.
     padded_payload: str = segments[1] + "==="
     try:
-        decoded: dict[str, Any] = json.loads(base64.urlsafe_b64decode(padded_payload))
+        decoded: Any = json.loads(base64.urlsafe_b64decode(padded_payload))
     except (ValueError, UnicodeDecodeError) as exc:
-        raise BeliContractError("Access token payload is not valid JSON") from exc
-    value: Any = decoded.get(claim)
+        raise BeliContractError("Token payload is not valid JSON") from exc
+    if not isinstance(decoded, dict):
+        raise BeliContractError("Token payload is not a JSON object")
+    return decoded
+
+
+def _jwt_claim(access_token: str, claim: str) -> str:
+    """Read one non-empty string claim from a JWT."""
+    value: Any = _jwt_payload(access_token).get(claim)
     if not isinstance(value, str) or not value:
         raise BeliContractError(f"Access token has no usable '{claim}' claim")
     return value
@@ -181,26 +205,6 @@ class PasswordCredentials:
 
 class CredentialConfigError(Exception):
     """The credentials in the environment are present but unusable as written."""
-
-
-def refresh_token_from_env() -> TokenPair | None:
-    """Build a token pair from BELI_REFRESH_TOKEN, skipping password login.
-
-    This is the escape hatch for an account that has no password — Beli
-    onboards by phone and SMS code, so `/api/token/` can reject credentials
-    that are perfectly correct simply because no password grant exists. A
-    refresh token captured from the app's own traffic works identically to one
-    minted by login, and is valid for 7 days.
-
-    `fetched_at` is 0.0 deliberately: the token's real age is unknown, so the
-    client refreshes it on first use rather than assuming it is warm.
-    """
-    refresh: str | None = os.environ.get("BELI_REFRESH_TOKEN")
-    if not refresh:
-        return None
-    # The access token is minted by the first refresh; a placeholder here would
-    # fail JWT claim extraction, so an empty string makes the gap explicit.
-    return TokenPair(access="", refresh=refresh.strip(), fetched_at=0.0)
 
 
 def credentials_from_env() -> PasswordCredentials | None:

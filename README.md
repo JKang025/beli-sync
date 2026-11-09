@@ -1,155 +1,114 @@
-# belisync
+# beli
 
-Reads a [Beli](https://beliapp.com) account through its unofficial API and
-exports rated places as a stable JSON artifact.
+A read-only CLI over your own [Beli](https://beliapp.com) data: the places you
+have rated and bookmarked, with each place's details. Built for agents to call
+with no setup. Every command prints JSON, state lives in one fixed folder, the
+data refreshes itself, and an expired session renews from the macOS Keychain.
 
-Scope is Beli extraction only. Writing to Google Maps is handled by a separate
-web agent that consumes `data/beli_ranked.json`; nothing here talks to Google.
+Beli has no public API. This uses its undocumented backend, as mapped by
+community reverse engineering and then verified live
+([docs/beli-endpoints.md](docs/beli-endpoints.md)). It never writes to Beli.
 
-Beli has no public API. Everything here comes from community reverse
-engineering, cross-checked against two independent efforts that agree on the
-host split and the auth shape:
-[ProjectBarks/beli-api](https://github.com/ProjectBarks/beli-api) (from
-observed app traffic, MIT, OpenAPI 3.1, 140 operations) and
-[jcjc-dev/beli-mcp](https://github.com/jcjc-dev/beli-mcp) (from the Android
-app). A third, [clementou/restaurants](https://github.com/clementou/restaurants),
-is a working Python implementation of the same read path.
+Writing to Google Maps is out of scope: a separate web agent does that, using
+the Google Place IDs this CLI returns.
 
-This package is **read-only**. It never ranks, bookmarks, follows or posts.
+## Setup, once
 
-## Quick start
+```bash
+uv tool install --editable /Users/jkang/repos/mobile-agent
+beli auth login
+```
+
+`beli auth login` asks for your Beli email (or `+1…` phone) and password,
+stores the password in the macOS Keychain, and runs a first sync. It can also
+take `BELI_EMAIL` / `BELI_PHONE` / `BELI_PASSWORD` from the environment or a
+`.env` in the current directory.
+
+After that, `beli` works from any directory, for you or an agent.
+
+## Use
+
+```bash
+beli schema                                   # what an agent should read first
+beli places --status bookmarked
+beli places -c RES --city brooklyn --min-score 9 --open-only
+beli places --near 40.7128,-74.0060 --within 1
+beli place "Lucali"
+beli stats --by cuisine
+beli sql "SELECT name, best_score FROM place_summary ORDER BY best_score DESC LIMIT 10"
+beli export --format csv --out places.csv
+beli status                                   # login and snapshot state, no network
+```
+
+[AGENTS.md](AGENTS.md) is the guide for agents: recipes, the output envelope,
+and what each exit code means.
+
+## How it works
+
+```
+beli <query>
+  └─ snapshot older than 12h, or missing?
+       └─ sync: ~10 requests to Beli (rankings + bookmarks × 5 categories)
+            └─ session: stored token → refresh, or Keychain password → login
+            └─ build a fresh SQLite file, swap it in atomically
+  └─ answer from the local SQLite snapshot (read-only)
+```
+
+- **Local snapshot.** Beli can't filter your own data, so every question would
+  otherwise refetch everything. One sync of about 10 requests costs ~5 seconds,
+  then every query is instant and makes no requests. That's also kinder to an
+  unofficial API than an agent firing one request per question.
+- **Rebuilt, never migrated.** Each sync writes a complete new database and
+  renames it over the old one. Readers never see a half-written file,
+  deletions on Beli disappear locally, and a schema change just rebuilds.
+- **One sync at a time.** Several agent calls can arrive at once. A file lock
+  makes the first one sync and the rest find a fresh snapshot.
+- **Stale beats nothing.** If an automatic sync fails but a snapshot exists,
+  the command answers from it and says so in `meta.warnings`.
+- **Read-only SQL.** `beli sql` opens the snapshot read-only twice over (a
+  `mode=ro` URI and `query_only`), and adds a `distance_km()` function.
+
+State, in `~/.local/share/beli/` (or `$BELI_HOME`):
+
+| File | Holds |
+|---|---|
+| `tokens.json` | session tokens, `0600` |
+| `account.json` | which email/phone to log in with (not secret) |
+| `beli.db` | the snapshot, `0600` |
+| `sync.lock` | held during a sync |
+
+The password is only ever in the Keychain, under service `beli-cli`.
+
+## Data
+
+The database holds 620 places, 575 ratings and 46 bookmarks for the account
+it was built against. Every place carries a Google Place ID. See
+`beli schema` for every column. Highlights:
+
+- **places**: name, Google `place_id`, status/`is_closed`, city, neighborhood,
+  coordinates, cuisines, price, website, phone, opening hours, distinctions
+  (awards and list placements).
+- **ratings**: category, score, rank within category, when rated, last visit.
+- **bookmarks**: category, when bookmarked.
+
+Not available: notes (the endpoint returns nothing for this account) and
+per-visit dates (empty on Beli's side; `last_visited` is the latest one).
+
+## Development
 
 ```bash
 uv sync
-cp .env.example .env
-```
-
-Put one identifier and your password in `.env` (gitignored). Beli is app-only,
-so there is no session token to borrow — these are real account credentials.
-The password is used once to mint tokens and is never written to disk.
-
-```
-BELI_EMAIL=you@example.com     # or BELI_PHONE=+14155551234
-BELI_PASSWORD=...
-```
-
-### If password login is rejected
-
-`detail='No active account found with the given credentials'` is Django
-SimpleJWT's generic failure — it means the same thing for a wrong password and
-for an unrecognised identifier, so it does not tell you which. Try in order:
-
-1. **Phone, in E.164.** Two of the three reference implementations report that
-   phone is the only identifier Beli's login serializer honours
-   (`beli-mcp`'s schema rejects email outright). Malformed numbers are caught
-   locally so they cost no login attempt.
-2. **A refresh token captured from the app.** Beli onboards by phone and SMS
-   code, so an account may simply have no password grant — correct credentials
-   would still be rejected. Capture one instead:
-
-   - run the Beli app through [mitmproxy](https://mitmproxy.org) (an Android
-     emulator started with `-writable-system` so the CA can be installed as a
-     *system* certificate — apps targeting API 24+ do not trust user CAs),
-   - sign in and find `POST /api/token/` in the flow list,
-   - copy `refresh` from the response body into `BELI_REFRESH_TOKEN` in `.env`.
-
-   It is valid for 7 days and works identically to a minted one. Beli's client
-   is a Capacitor webview, so its traffic is plain JSON with no certificate
-   pinning observed.
-
-Beli throttles repeated logins, so wait between attempts rather than looping.
-
-Then run the one-shot confirmation script:
-
-```bash
-uv run python run_verify.py
-```
-
-It loads `.env`, logs in, calls every endpoint the pipeline depends on, prints
-a report, and writes `data/beli_ranked.json` plus raw responses to `data/raw/`
-for schema inspection. After the first run, `.beli-tokens.json` holds a refresh
-token good for ~7 days, so later runs never touch the password.
-
-The same thing is available as subcommands, which also read `.env`:
-
-```bash
-uv run belisync login    # mint tokens
-uv run belisync verify   # confirm the contract + coverage report
-uv run belisync pull     # export only, no report
-```
-
-## The confirmed contract
-
-| Concern | Finding |
-|---|---|
-| Auth host | `backoffice-service-onboarding-t57o3dxfca-nn.a.run.app` |
-| Read host | `backoffice-service-t57o3dxfca-nn.a.run.app` |
-| Auth | SimpleJWT. `POST /api/token/` with `{email\|phone_no, password}` → `{access, refresh}`. No app secret. **Email login confirmed live**, despite `beli-mcp` claiming phone-only. |
-| Access token | 20 minutes, `Authorization: Bearer <access>` |
-| Refresh token | 7 days, **not rotated** — one login covers a week of unattended runs |
-| Account UUID | the access token's `user_id` claim, so no profile call is needed |
-| Mandatory headers | `Origin` (value unvalidated) **and** a browser-like `User-Agent`. Omit either → `403`. |
-| Trailing slashes | mandatory on every path |
-| Throttle | space requests ~400ms apart; rapid repeated logins are throttled |
-| Rankings | `GET /api/get-ranking/?user=<uuid>&category=<code>`; `category` required |
-| Categories | `RES`, `COF`, `DES`, `BAR`, `BAK` — no endpoint lists them |
-| Bookmarks | `GET /api/get-bookmark/` — **broken live**: bare GET → `400 No identifier`, `?user=<uuid>` → `405`. Both references document it as parameterless. Treated as non-fatal. |
-| Pagination | `/api/get-ranking/` returns `{results}` alone, everything inlined — **395 rows in one response, live**, no `count` or `next`. The full DRF envelope is still handled in case it appears. |
-| Known flaky | `/api/followers/` and `/api/average-score/` 503 intermittently |
-
-### Live verification (2026-11-08)
-
-Against a real account with 575 ratings across all five categories:
-
-- **575/575 carry a Google Place ID** (`place_id`, all `ChIJ…`-shaped), and
-  575/575 carry valid coordinates. Beli resolves the Google identity upstream,
-  so a consumer needs no place matching at all.
-- 574 unique places — one venue is rated under two categories (`BAK` + `COF`).
-  Consumers keying by place should dedupe on `google_place_id`.
-- Business `status` includes `CLOSED_PERMANENTLY` (31) and
-  `CLOSED_TEMPORARILY` (4); consumers may want to filter or flag these.
-- `visit_dates` is empty on every row; notes are not part of the ranking
-  payload (Beli stores them in a separate field table).
-
-## Layout
-
-```
-run_verify.py          one-shot confirmation script (reads .env)
-src/belisync/
-  config.py      hosts, mandatory headers, category codes, token TTLs
-  errors.py      auth / forbidden / throttled / contract-changed
-  env.py         .env loading; real environment takes precedence
-  transport.py   throttled httpx client, header injection, status→error mapping
-  auth.py        TokenPair, JWT claim read, 0600 atomic token storage
-  models.py      Beli-shaped models (tolerant) → RankedPlace (closed contract)
-  client.py      token lifecycle, pagination, normalization
-  verification.py  endpoint sweep, coverage report, artifact writing
-  cli.py         login / verify / pull
-```
-
-`Business` and `RankingEntry` mirror Beli's wire format and keep unknown extra
-fields, so a schema change shows up in the raw dumps instead of vanishing.
-`RankedPlace` is the opposite — a closed shape later stages depend on. The
-boundary between their shape and ours is deliberately one hop.
-
-## Caveats
-
-- **Unofficial.** Endpoints can change without notice. A failed run usually
-  means Beli changed something, not that your account is wrong.
-- **ToS gray area.** Your own credentials against undocumented endpoints.
-  Fine for personal use; not a basis for a product.
-- `data/` holds your full rating history and is gitignored. Raw dumps are
-  written `0700`.
-- `.env` and `.beli-tokens.json` are gitignored; the token file is written
-  `0600` and replaced atomically.
-
-## Tests
-
-```bash
 uv run pytest
 ```
 
-46 tests, no network. They cover the status-to-error mapping, the
-refresh-and-retry-once path, both pagination envelopes, the short-read guard,
-refusal to follow an off-host pagination URL, `.env` precedence, and an
-end-to-end run of `run_verify.py` against a mocked backend.
+Tests never touch the network, your real Keychain, your state folder, or
+this repo's `.env`. `tests/conftest.py` isolates all four.
+
+## Caveats
+
+- **Unofficial.** Beli can change its API without notice. When it does,
+  commands exit with code 5 and a message naming what changed.
+- **ToS gray area.** Your own credentials against undocumented endpoints.
+  Fine for personal use; not a basis for a product.
+- **The session renews weekly** from the Keychain password. If you change your
+  Beli password, run `beli auth login` again.

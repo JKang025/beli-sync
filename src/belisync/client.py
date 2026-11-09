@@ -1,10 +1,10 @@
-"""The Beli read client: authentication lifecycle plus the endpoints we use.
+"""The Beli read client: token lifecycle plus the two endpoints the CLI needs.
 
 Token lifecycle owned here
 --------------------------
 `BeliClient` holds the one piece of genuinely mutable state in this package —
 the current `TokenPair` — because token refresh has to be coordinated with
-every outgoing call and splitting it across layers makes the retry logic
+every outgoing call, and splitting it across layers makes the retry logic
 ambiguous. The rules it enforces:
 
   * refresh pre-emptively when the access token is near its 20-minute TTL,
@@ -12,8 +12,11 @@ ambiguous. The rules it enforces:
   * never loop: a second 401 is raised, because looping on bad credentials is
     how accounts get throttled.
 
-Password login is a separate, explicit call. The normal path is refresh-only,
-so a weekly `login` is enough for daily unattended runs.
+Password login is a separate, explicit call; deciding *when* to fall back to
+it (e.g. after the 7-day refresh token dies) belongs to `session.py`.
+
+Reads return raw dicts rather than models so the sync layer can validate
+them in one place and so raw shapes stay inspectable when Beli drifts.
 """
 
 from __future__ import annotations
@@ -22,24 +25,18 @@ from typing import Any, Final
 from urllib.parse import urlsplit
 
 from .auth import PasswordCredentials, TokenPair, token_pair_from_response
-from .config import API_HOST, CATEGORY_LABELS, ONBOARD_HOST
+from .config import API_HOST, ONBOARD_HOST
 from .errors import BeliAuthError, BeliContractError
-from .models import (
-    Business,
-    RankedPlace,
-    RankingEntry,
-    ResultsPage,
-    coordinates_if_valid,
-    normalized_rated_at,
-)
+from .models import ResultsPage
 from .transport import ThrottledTransport
 
 LOGIN_PATH: Final = "/api/token/"
 REFRESH_PATH: Final = "/api/token/refresh/"
-LOGGED_IN_PATH: Final = "/api/user/logged-in/"
 RANKING_PATH: Final = "/api/get-ranking/"
 BOOKMARK_PATH: Final = "/api/get-bookmark/"
 
+# A guard, not an expectation: get-ranking currently returns everything in
+# one response, so more than a handful of pages would mean a pagination loop.
 MAX_PAGES_PER_CATEGORY: Final = 200
 
 
@@ -53,7 +50,7 @@ class BeliClient:
     @property
     def tokens(self) -> TokenPair:
         if self._tokens is None:
-            raise BeliAuthError("Not authenticated: log in or supply a stored token pair")
+            raise BeliAuthError("Not authenticated: no token pair loaded")
         return self._tokens
 
     @property
@@ -64,7 +61,7 @@ class BeliClient:
     # ---- authentication -------------------------------------------------
 
     def login(self, credentials: PasswordCredentials) -> TokenPair:
-        """Exchange a password for a fresh token pair. Used once per ~7 days."""
+        """Exchange a password for a fresh token pair."""
         response: dict[str, Any] = self._transport.request_json(
             "POST", ONBOARD_HOST + LOGIN_PATH, json_body=credentials.to_login_body()
         )
@@ -106,17 +103,8 @@ class BeliClient:
 
     # ---- reads ----------------------------------------------------------
 
-    def logged_in_profile(self) -> dict[str, Any]:
-        """The account's own profile. Raw dict — we only use it to prove auth works."""
-        return self._get(ONBOARD_HOST + LOGGED_IN_PATH)
-
     def raw_rankings(self, category: str) -> list[dict[str, Any]]:
-        """Every ranking row for one category, following pagination if present.
-
-        Returns raw dicts rather than models so callers can dump exactly what
-        Beli sent — essential when the contract is reverse-engineered and a
-        schema drift needs diagnosing.
-        """
+        """Every ranking row for one category, following pagination if present."""
         first_url: str = API_HOST + RANKING_PATH
         page: ResultsPage = _parse_page(
             self._get(first_url, params={"user": self.user_id, "category": category})
@@ -136,28 +124,34 @@ class BeliClient:
             next_url = page.next
 
         # A short read is worse than an error: it would silently drop ratings
-        # from the export and look like the user had deleted them.
+        # from the store and look like the user had deleted them.
         if expected_total is not None and len(collected) != expected_total:
             raise BeliContractError(
                 f"Category {category}: got {len(collected)} rows, expected {expected_total}"
             )
         return collected
 
-    def raw_bookmarks(self) -> list[dict[str, Any]]:
-        """The want-to-try list.
+    def raw_bookmarks(self, category: str) -> list[dict[str, Any]]:
+        """Every want-to-try bookmark for one category.
 
-        Currently broken against the live API: both references document this
-        as parameterless, but a bare GET returns 400 "No identifier", and
-        `?user=<uuid>` returns 405. The right identifier is still unknown, and
-        the sync does not depend on bookmarks, so callers treat failure here as
-        non-fatal.
+        Needs both `user` and `category` — a bare GET answers 400 "No
+        identifier" and `user` alone answers 405, despite both community
+        references documenting it as parameterless. The response is not a DRF
+        envelope but `{"<Category Display Name>": [...]}`, with a display name
+        ("Ice Cream & Dessert") that differs from the ranking labels, so the
+        single key is unwrapped without being matched against anything.
         """
-        page: ResultsPage = _parse_page(self._get(API_HOST + BOOKMARK_PATH))
-        return list(page.results)
-
-    def all_raw_rankings(self) -> dict[str, list[dict[str, Any]]]:
-        """Raw ranking rows for every known category, keyed by category code."""
-        return {category: self.raw_rankings(category) for category in CATEGORY_LABELS}
+        payload: dict[str, Any] = self._get(
+            API_HOST + BOOKMARK_PATH, params={"user": self.user_id, "category": category}
+        )
+        if len(payload) != 1:
+            raise BeliContractError(
+                f"Bookmarks for {category}: expected one category key, got {len(payload)}"
+            )
+        (items,) = payload.values()
+        if not isinstance(items, list):
+            raise BeliContractError(f"Bookmarks for {category}: category value is not a list")
+        return items
 
 
 def _parse_page(payload: dict[str, Any]) -> ResultsPage:
@@ -177,54 +171,3 @@ def _assert_same_origin(url: str, expected_host: str) -> None:
     candidate, expected = urlsplit(url), urlsplit(expected_host)
     if candidate.scheme != "https" or candidate.netloc != expected.netloc:
         raise BeliContractError(f"Pagination URL left the API host: {candidate.netloc}")
-
-
-def to_ranked_places(raw_by_category: dict[str, list[dict[str, Any]]]) -> list[RankedPlace]:
-    """Flatten raw ranking rows into our own validated, category-ranked shape.
-
-    Ranking is derived here rather than trusted from Beli: rows are sorted by
-    score descending within each category, and the sort is stable so Beli's
-    own tie ordering survives.
-    """
-    ranked: list[RankedPlace] = []
-    for category, rows in raw_by_category.items():
-        entries: list[RankingEntry] = [_parse_entry(row) for row in rows]
-        by_score: list[RankingEntry] = sorted(entries, key=lambda entry: -entry.score)
-        ranked.extend(
-            _to_ranked_place(entry, category, position)
-            for position, entry in enumerate(by_score, start=1)
-        )
-    return ranked
-
-
-def _parse_entry(row: dict[str, Any]) -> RankingEntry:
-    try:
-        return RankingEntry.model_validate(row)
-    except ValueError as exc:
-        raise BeliContractError(f"Unexpected ranking row shape: {exc}") from exc
-
-
-def _to_ranked_place(entry: RankingEntry, category: str, rank: int) -> RankedPlace:
-    business: Business = entry.business
-    latitude, longitude = coordinates_if_valid(business)
-    return RankedPlace(
-        ranking_id=entry.id,
-        business_id=business.id,
-        category=category,
-        category_label=CATEGORY_LABELS.get(category, category),
-        rank=rank,
-        name=business.name,
-        score=entry.score,
-        google_place_id=business.place_id or None,
-        latitude=latitude,
-        longitude=longitude,
-        city=business.city or "",
-        country=business.country or "",
-        neighborhood=business.neighborhood or business.borough or "",
-        cuisines=business.cuisines,
-        price=business.price,
-        status=business.status or "",
-        beli_url=business.quick_link or "",
-        website=business.website or "",
-        rated_at=normalized_rated_at(entry.created_dt),
-    )

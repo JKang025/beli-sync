@@ -60,6 +60,6 @@ def test_phone_only_env_file_is_accepted(tmp_path: Path) -> None:
 
 def test_example_file_ships_no_real_password() -> None:
     """.env.example is committed, so it must never carry a usable secret."""
-    example: Path = Path(".env.example")
+    example: Path = Path(__file__).resolve().parents[1] / ".env.example"
     assert example.is_file()
     assert "BELI_PASSWORD=\n" in example.read_text()

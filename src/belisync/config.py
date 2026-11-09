@@ -9,7 +9,6 @@ settled rather than guessed. They can still change without notice.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Final
 
 # Beli runs on Google Cloud Run behind four hosts. Only two matter for reads:
@@ -47,5 +46,3 @@ CATEGORY_LABELS: Final[dict[str, str]] = {
 # on use, so one stored refresh token stays valid for its whole lifetime.
 ACCESS_TOKEN_TTL_SECONDS: Final = 20 * 60
 REFRESH_SAFETY_MARGIN_SECONDS: Final = 60
-
-DEFAULT_TOKEN_PATH: Final = Path(".beli-tokens.json")

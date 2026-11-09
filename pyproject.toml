@@ -1,7 +1,7 @@
 [project]
 name = "belisync"
 version = "0.1.0"
-description = "Read a Beli account through its unofficial API and export rated places."
+description = "Agent-friendly CLI over your own Beli ratings and bookmarks."
 readme = "README.md"
 authors = [
     { name = "Jeffrey Kang", email = "knightdips@gmail.com" }
@@ -9,13 +9,14 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.28.1",
+    "keyring>=25.7.0",
     "pydantic>=2.13.5",
     "python-dotenv>=1.2.4",
     "typer>=0.27.3",
 ]
 
 [project.scripts]
-belisync = "belisync.cli:app"
+beli = "belisync.cli:app"
 
 [build-system]
 requires = ["hatchling"]
