@@ -19,8 +19,11 @@ API_HOST: Final = "https://backoffice-service-t57o3dxfca-nn.a.run.app"
 
 # The backend rejects anything that does not look like a browser with
 # 403 {"detail": "You do not have permission..."}. An Origin header must be
-# present; its value is not validated. Trailing slashes on paths are mandatory.
-REQUIRED_ORIGIN: Final = "https://localhost"
+# present, and since late November 2026 the ONBOARD host also checks its value:
+# "http://localhost" passes, while "https://localhost", a missing Origin and
+# other origins get 403 (checked 2026-11-23). The API host accepts either.
+# Trailing slashes on paths are mandatory.
+REQUIRED_ORIGIN: Final = "http://localhost"
 BROWSER_USER_AGENT: Final = (
     "Mozilla/5.0 (Linux; Android 16; SM-S928U) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/149.0.7827.91 Mobile Safari/537.36"

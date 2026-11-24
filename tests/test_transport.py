@@ -126,3 +126,13 @@ def test_long_plain_text_error_body_is_withheld() -> None:
             transport.request_json("GET", f"{API_HOST}/api/get-bookmark/", bearer_token="t")
 
     assert "xxxx" not in str(caught.value)
+
+
+@respx.mock
+def test_forbidden_error_surfaces_belis_own_detail_string() -> None:
+    respx.get(f"{API_HOST}/api/get-bookmark/").mock(
+        return_value=httpx.Response(403, json={"detail": "Blocked client version"})
+    )
+    with ThrottledTransport() as transport, pytest.raises(BeliForbiddenError) as excinfo:
+        transport.request_json("GET", f"{API_HOST}/api/get-bookmark/")
+    assert "Blocked client version" in str(excinfo.value)

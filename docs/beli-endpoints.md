@@ -4,6 +4,12 @@ Probed read-only against a real account on 2026-11-09, recording response
 shapes only. This supersedes the community references wherever they disagree.
 `{uuid}` is the account UUID from the access token's `user_id` claim.
 
+**2026-11-23:** the ONBOARD host started checking the `Origin` value. Only
+`http://localhost` passes; `https://localhost` (the previous value), a missing
+Origin, `https://beliapp.com` and `capacitor://localhost` all get
+`403 "You do not have permission to perform this action."`. The API host still
+accepts both `http://` and `https://localhost`.
+
 ## Used by the CLI
 
 | Endpoint | Status | Shape |
