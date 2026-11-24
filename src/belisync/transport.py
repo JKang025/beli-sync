@@ -39,8 +39,8 @@ def browser_headers(bearer_token: str | None = None) -> dict[str, str]:
     """The header set Beli requires on every request.
 
     Origin and User-Agent are both mandatory: omit either and the backend
-    answers 403 regardless of how valid the bearer token is. Origin's *value*
-    is not validated, only its presence.
+    answers 403 regardless of how valid the bearer token is. The login host
+    also checks Origin's value; see REQUIRED_ORIGIN.
     """
     headers: dict[str, str] = {
         "Accept": "application/json",
@@ -158,6 +158,7 @@ def _decode_or_raise(response: httpx.Response) -> dict[str, Any]:
         raise BeliForbiddenError(
             "HTTP 403: Beli refused the request. This normally means the Origin "
             "or User-Agent header was missing or did not look like a browser."
+            f"{_server_detail(response)}"
         )
     if status == 429:
         raise BeliThrottledError("HTTP 429: rate-limited. Wait before retrying.")
